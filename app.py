@@ -27,6 +27,7 @@ from pypdf import PdfReader, PdfWriter
 import fitz  # PyMuPDF: ruta especial para PDFs gigantes, sin alterar el flujo normal
 
 import caratulas_rapidas
+import revision_caratulas
 
 # ================================================================
 # CONFIGURACIÓN GENERAL (OPTIMIZADA PARA RAILWAY / HASTA 8 GB RAM)
@@ -1549,6 +1550,16 @@ def run_background_job(job_id: str, job_type: str, token: str, payload: dict[str
                 update_job(job_id, job_state="finished", status=resultado["status"], result=resultado)
                 return
 
+            if job_type == "revisar_caratulas":
+                resultado = revision_caratulas.revisar(token, payload, DOWNLOAD_WORKERS, progress_callback)
+                update_job(job_id, job_state="finished", status=resultado["status"], result=resultado)
+                return
+
+            if job_type == "corregir_caratulas":
+                resultado = revision_caratulas.corregir(token, payload, DOWNLOAD_WORKERS, progress_callback)
+                update_job(job_id, job_state="finished", status=resultado["status"], result=resultado)
+                return
+
             if job_type == "tomos":
                 source_ids: list[str] = []
                 caratula_id = str(payload.get("caratula_id") or "").strip()
@@ -1615,7 +1626,8 @@ def health():
         active_jobs = sum(1 for job in jobs.values() if job.get("job_state") in {"queued", "running"})
     return jsonify({"status": "ok", "service": "sistema-maestro-pdf", "max_concurrent_jobs": MAX_CONCURRENT_JOBS,
                     "download_workers": DOWNLOAD_WORKERS, "max_concurrent_tomos": MAX_CONCURRENT_TOMOS,
-                    "caratulas_rapidas": True, "caratulas_workers": CARATULAS_WORKERS,
+                    "caratulas_rapidas": True, "revisar_caratulas": True, "corregir_caratulas": True,
+                    "caratulas_workers": CARATULAS_WORKERS,
                     "compilar_con_qpdf": COMPILAR_CON_QPDF and bool(shutil.which("qpdf")),
                     "tomos_grupo": TOMOS_SOURCE_GROUP_SIZE, "tomos_merge_workers": TOMOS_MERGE_WORKERS,
                     "recursos_ram_mb": RECURSOS_RAM_MB, "recursos_cpu": RECURSOS_CPU,
@@ -1658,6 +1670,44 @@ def caratulas_lote():
         return jsonify({"status": "error", "detail": str(exc)}), 400
     except Exception as exc:
         app.logger.exception("Error crítico en /caratulas/lote")
+        return jsonify({"status": "error", "detail": str(exc)}), 500
+
+
+@app.post("/caratulas/revisar")
+def caratulas_revisar():
+    """Compara carátulas con la plantilla en uso. Solo lee; se consulta en /trabajos/<id>."""
+    try:
+        data = validate_payload(request.get_json(silent=True), ["items", "plantilla_id"])
+        token = get_bearer_token()
+        if not isinstance(data["items"], list) or len(data["items"]) > revision_caratulas.MAX_ARCHIVOS:
+            raise ValueError(f"Revisa hasta {revision_caratulas.MAX_ARCHIVOS} archivos por vez: marca menos carpetas.")
+        request_id = str(data.get("request_id") or uuid.uuid4().hex).strip()
+        job_id, created = create_or_reuse_job(job_type="revisar_caratulas", request_id=request_id, token=token, payload=data)
+        return jsonify({"status": "accepted", "job_state": "queued", "job_id": job_id, "request_id": request_id,
+                        "reused": not created, "poll_url": f"/trabajos/{job_id}", "message": "Revisión recibida."}), 202
+    except ValueError as exc:
+        return jsonify({"status": "error", "detail": str(exc)}), 400
+    except Exception as exc:
+        app.logger.exception("Error crítico en /caratulas/revisar")
+        return jsonify({"status": "error", "detail": str(exc)}), 500
+
+
+@app.post("/caratulas/corregir")
+def caratulas_corregir():
+    """Cambia en compilados y tomos solo las hojas de carátula distintas; se consulta en /trabajos/<id>."""
+    try:
+        data = validate_payload(request.get_json(silent=True), ["items", "plantilla_id", "caratulas"])
+        token = get_bearer_token()
+        if not isinstance(data["items"], list) or len(data["items"]) > revision_caratulas.MAX_ARCHIVOS:
+            raise ValueError(f"Corrige hasta {revision_caratulas.MAX_ARCHIVOS} archivos por vez.")
+        request_id = str(data.get("request_id") or uuid.uuid4().hex).strip()
+        job_id, created = create_or_reuse_job(job_type="corregir_caratulas", request_id=request_id, token=token, payload=data)
+        return jsonify({"status": "accepted", "job_state": "queued", "job_id": job_id, "request_id": request_id,
+                        "reused": not created, "poll_url": f"/trabajos/{job_id}", "message": "Corrección recibida."}), 202
+    except ValueError as exc:
+        return jsonify({"status": "error", "detail": str(exc)}), 400
+    except Exception as exc:
+        app.logger.exception("Error crítico en /caratulas/corregir")
         return jsonify({"status": "error", "detail": str(exc)}), 500
 
 
