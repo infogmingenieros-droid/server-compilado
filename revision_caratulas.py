@@ -46,6 +46,7 @@ LIMITE_DUDA = 0.10        # Hasta 10 %: hay que mirarla.
 MAX_PALABRAS_CARATULA = 60
 MAX_PALABRAS_DUDA = 40
 MIN_LETRAS_NOMBRE = 8
+MIN_LETRAS_FIJAS = 10     # Textos fijos más cortos no bastan para reconocer una plantilla.
 
 _MARCADOR = re.compile(r"[XY]{4,}", re.IGNORECASE)
 
@@ -208,19 +209,48 @@ def comparar(vista: Vista, actual: Diseno, otras: list[Diseno]) -> tuple[str, st
     return ("por_revisar" if diferencia <= LIMITE_DUDA else "ninguna"), ""
 
 
+def plantilla_de_origen(vista: Vista, disenos: list[Diseno]) -> Diseno | None:
+    """Plantilla de la que salió la página, aunque después se haya editado su dibujo.
+
+    Al mover el logo o cambiar un color, las carátulas de antes ya no se parecen
+    a la plantilla, pero siguen teniendo todos sus textos fijos.
+    """
+    posibles = [d for d in disenos
+                if sum(map(len, d.fijas.elements())) >= MIN_LETRAS_FIJAS and not d.fijas - vista.palabras]
+    return max(posibles, key=lambda d: sum(d.fijas.values()), default=None)
+
+
+def _version_anterior(diseno: Diseno) -> str:
+    return f"{diseno.nombre} (versión anterior)"
+
+
 def revisar_caratula(documento: fitz.Document, actual: Diseno, otras: list[Diseno]) -> dict[str, Any]:
     vista = Vista(documento[0])
     estado, plantilla = comparar(vista, actual, otras)
+    if estado == "ninguna":
+        origen = plantilla_de_origen(vista, [actual, *otras])
+        plantilla = _version_anterior(origen) if origen else ""
     # Una carátula que no se parece a ninguna viene de una plantilla borrada o cambiada.
     return {"estado": "distinta" if estado == "ninguna" else estado, "plantilla": plantilla, "texto": vista.texto}
 
 
 def _nombre_en_pagina(vista: Vista, disenos: list[Diseno], nombres: set[str]) -> bool:
     """¿El texto de la página es, sobre todo, el nombre de una carátula conocida?"""
-    # Se descuentan los textos fijos de las plantillas (razón social, proyecto...).
-    fijas = set().union(*(d.fijas for d in disenos))
-    pagina = "".join(p for p in (_plano(palabra[4]) for palabra in vista.lista) if p not in fijas)
-    return bool(pagina) and any(n in pagina and len(n) >= len(pagina) * 0.5 for n in nombres)
+    # Se descuentan los textos fijos (razón social, proyecto...). Primero solo los de
+    # su plantilla: otra puede tener fija una palabra del nombre, como «de».
+    palabras = [_plano(palabra[4]) for palabra in vista.lista]
+    origen = plantilla_de_origen(vista, disenos)
+    for fijas in (set(origen.fijas) if origen else set(), set().union(*(d.fijas for d in disenos))):
+        pagina = "".join(p for p in palabras if p not in fijas)
+        if pagina and any(n in pagina and len(n) >= len(pagina) * 0.5 for n in nombres):
+            return True
+    return False
+
+
+def _tiene_marca(vista: Vista, origen: Diseno) -> bool:
+    """¿Lleva un código de plantilla, como «PLANTILLA_SLIDES_V1»? Una hoja normal no lo tiene."""
+    return any("_" in p[4] and len(_plano(p[4])) >= MIN_LETRAS_FIJAS and _plano(p[4]) in origen.fijas
+               for p in vista.lista)
 
 
 def revisar_documento(documento: fitz.Document, actual: Diseno, otras: list[Diseno], nombres: set[str],
@@ -244,10 +274,15 @@ def revisar_documento(documento: fitz.Document, actual: Diseno, otras: list[Dise
         if estado in ("ninguna", "por_revisar") and not plantilla:
             # No coincide con ninguna plantilla de hoy. Solo se avisa si parece
             # una carátula; si no, es una hoja normal del expediente.
+            origen = plantilla_de_origen(vista, disenos)
             primera = indice == 0 and not saltar_primera
-            if len(vista.lista) > MAX_PALABRAS_DUDA or not (primera or _nombre_en_pagina(vista, disenos, nombres)):
+            if len(vista.lista) > MAX_PALABRAS_DUDA or not (
+                    primera or (origen and _tiene_marca(vista, origen)) or _nombre_en_pagina(vista, disenos, nombres)):
                 continue
-            estado = "por_revisar"
+            if estado == "ninguna" and origen:
+                estado, plantilla = "distinta", _version_anterior(origen)
+            else:
+                estado = "por_revisar"
         halladas += 1
         if estado != "igual":
             avisos.append({"pagina": indice + 1, "estado": estado, "plantilla": plantilla, "texto": vista.texto})
@@ -436,9 +471,11 @@ def _texto_variable(vista: Vista, fijas: Counter[str]) -> tuple[str, ...]:
     palabras = []
     for *_, palabra in vista.lista:
         clave = _plano(palabra)
+        if not clave:  # Un guion suelto no es parte del nombre.
+            continue
         if quedan[clave] > 0:
             quedan[clave] -= 1
-        elif _exacto(palabra):
+        else:
             palabras.append(_exacto(palabra))
     return tuple(palabras)
 
@@ -475,9 +512,11 @@ def corregir_documento(ruta: str, paginas: list[int], caratulas: list[tuple[tupl
             if estado == "igual":
                 quedan.append({"pagina": numero, "motivo": "Ya tiene el diseño correcto."})
                 continue
-            fijas = next((d.fijas for d in otras if plantilla and d.nombre == plantilla), todas)
-            texto = _texto_variable(vista, fijas)
-            nueva = next((pdf for dice, pdf in caratulas if _dicen_lo_mismo(texto, dice)), None)
+            igual_a = next((d for d in otras if plantilla and d.nombre == plantilla), None)
+            origen = igual_a or plantilla_de_origen(vista, [actual, *otras])
+            # Sin plantilla conocida se prueba quitando los textos fijos de todas, y sin quitar nada.
+            textos = [_texto_variable(vista, f) for f in ([origen.fijas] if origen else [todas, Counter()])]
+            nueva = next((pdf for texto in textos for dice, pdf in caratulas if _dicen_lo_mismo(texto, dice)), None)
             if nueva is None:
                 quedan.append({"pagina": numero, "motivo": "No hay una carátula de la plantilla elegida que diga lo mismo. "
                                                              "Rehazla primero en Carátulas."})
